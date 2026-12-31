@@ -1,21 +1,24 @@
-name: Build & Deploy DesignCraft Web
+name: Build & Deploy DesignCraft Web (R2)
 
 on:
   workflow_dispatch:
     inputs:
-      cloudflare_project_name:
-        description: 'Cloudflare Pages project name'
+      artifact_run_id:
+        description: 'Optional: existing GitHub Actions Run ID to deploy without rebuilding (e.g. 52912414346)'
         required: false
-        default: 'designcraft-web'
+        default: ''
+      r2_prefix:
+        description: 'Subdirectory prefix inside R2 bucket (default: designcraft)'
+        required: false
+        default: 'designcraft'
   push:
     branches: [main]
     paths:
       - 'apps/designcraft-web/**'
-      - '.github/workflows/deploy-web.yml'
 
 permissions:
   contents: read
-  deployments: write
+  actions: read
 
 concurrency:
   group: deploy-web-${{ github.ref }}
@@ -26,10 +29,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Download prebuilt artifact (skip Rust build)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist/web
+          gh run download "${{ inputs.artifact_run_id }}" \
+            -R "${{ github.repository }}" \
+            -n designcraft-web-dist \
+            -D dist/web
+          ls -lh dist/web/
+
       - name: Checkout DesignCraft
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '') }}
         uses: actions/checkout@v4
 
       - name: Checkout craft-fonts (UI CJK/Georgian fonts)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '') }}
         uses: actions/checkout@v4
         with:
           repository: storytold/craft-fonts
@@ -37,82 +54,87 @@ jobs:
           path: craft-fonts
 
       - name: Setup Rust stable + wasm32 target
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '') }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo build
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '') }}
         uses: Swatinem/rust-cache@v2
 
       - name: Install Trunk
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '') }}
         uses: taiki-e/install-action@trunk
 
       - name: Build designcraft-web (WASM release)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '') }}
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
         run: |
           cd apps/designcraft-web
           trunk build --release
 
-      - name: Prepare Cloudflare Pages headers & check bundle sizes
-        id: check_size
+      - name: Print bundle sizes
         run: |
-          cat <<'EOF' > dist/web/_headers
-          /*
-            X-Content-Type-Options: nosniff
-            Referrer-Policy: strict-origin-when-cross-origin
-
-          /*.wasm
-            Cache-Control: public, max-age=31536000, immutable
-            Content-Type: application/wasm
-
-          /*.js
-            Cache-Control: public, max-age=31536000, immutable
-          EOF
-
           echo "### DesignCraft Web Bundle Sizes" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           ls -lh dist/web/ | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-          MAX_BYTES=26214400
-          OVERSIZED=false
-          for f in dist/web/*; do
-            [ -f "$f" ] || continue
-            SIZE=$(stat -c%s "$f")
-            if [ "$SIZE" -gt "$MAX_BYTES" ]; then
-              echo "::warning file=$f::File exceeds Cloudflare Pages 25 MiB limit ($SIZE bytes). Use Cloudflare R2 for this asset."
-              OVERSIZED=true
-            fi
-          done
-          echo "oversized=$OVERSIZED" >> "$GITHUB_OUTPUT"
-
       - name: Upload dist/web artifact
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.artifact_run_id != '') }}
         uses: actions/upload-artifact@v4
         with:
           name: designcraft-web-dist
           path: dist/web
           retention-days: 14
 
-      - name: Deploy to Cloudflare Pages
-        if: env.HAS_CF_CREDS == 'true' && steps.check_size.outputs.oversized != 'true'
+      - name: Deploy dist/web to Cloudflare R2
+        if: env.HAS_R2_CREDS == 'true'
         env:
-          HAS_CF_CREDS: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
-          PROJECT_NAME: ${{ inputs.cloudflare_project_name || 'designcraft-web' }}
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist/web --project-name=${{ inputs.cloudflare_project_name || 'designcraft-web' }} --branch=main
+          HAS_R2_CREDS: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_BUCKET_NAME != '' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_PREFIX: ${{ inputs.r2_prefix || 'designcraft' }}
+        run: |
+          # Remove Pages-only _headers file if present from earlier artifact
+          rm -f dist/web/_headers
+
+          # 1. Sync hashed WASM assets with explicit application/wasm + immutable cache
+          aws s3 sync dist/web "s3://${R2_BUCKET}/${R2_PREFIX}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --exclude "*" --include "*.wasm" \
+            --content-type "application/wasm" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          # 2. Sync hashed JS assets with immutable cache
+          aws s3 sync dist/web "s3://${R2_BUCKET}/${R2_PREFIX}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --exclude "*" --include "*.js" \
+            --content-type "application/javascript; charset=utf-8" \
+            --cache-control "public, max-age=31536000, immutable"
+
+          # 3. Sync remaining assets (CSS, icons, etc.)
+          aws s3 sync dist/web "s3://${R2_BUCKET}/${R2_PREFIX}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --exclude "*.wasm" --exclude "*.js" --exclude "index.html"
+
+          # 4. Upload index.html last with no-cache so updates appear immediately
+          aws s3 cp dist/web/index.html "s3://${R2_BUCKET}/${R2_PREFIX}/index.html" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "text/html; charset=utf-8" \
+            --cache-control "no-cache, must-revalidate"
+
+          echo "✅ **Deployed to Cloudflare R2**: \`s3://${R2_BUCKET}/${R2_PREFIX}/index.html\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Deployment Status Summary
         env:
-          HAS_CF_CREDS: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+          HAS_R2_CREDS: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_BUCKET_NAME != '' }}
         run: |
-          if [ "$HAS_CF_CREDS" != "true" ]; then
-            echo "ℹ️ **Cloudflare Pages deploy skipped**: Add \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` in Repository Settings → Secrets and variables → Actions, then re-run this workflow." >> "$GITHUB_STEP_SUMMARY"
-          elif [ "${{ steps.check_size.outputs.oversized }}" = "true" ]; then
-            echo "⚠️ **Cloudflare Pages deploy skipped**: One or more files exceeded Cloudflare Pages' 25 MiB single-file limit. Deploy \`dist/web\` to **Cloudflare R2** instead." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "✅ **Deployed to Cloudflare Pages** successfully!" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$HAS_R2_CREDS" != "true" ]; then
+            echo "ℹ️ **Cloudflare R2 deploy skipped**: Add \`CLOUDFLARE_ACCOUNT_ID\`, \`R2_ACCESS_KEY_ID\`, \`R2_SECRET_ACCESS_KEY\`, \`R2_BUCKET_NAME\` in Repository Settings → Secrets and variables → Actions, then run this workflow with \`artifact_run_id: 52912414346\` for an instant (~30s) deploy!" >> "$GITHUB_STEP_SUMMARY"
           fi
