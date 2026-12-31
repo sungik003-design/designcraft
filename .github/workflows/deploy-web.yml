@@ -1,0 +1,118 @@
+name: Build & Deploy DesignCraft Web
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloudflare_project_name:
+        description: 'Cloudflare Pages project name'
+        required: false
+        default: 'designcraft-web'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/designcraft-web/**'
+      - '.github/workflows/deploy-web.yml'
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: deploy-web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout DesignCraft
+        uses: actions/checkout@v4
+
+      - name: Checkout craft-fonts (UI CJK/Georgian fonts)
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+
+      - name: Setup Rust stable + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@trunk
+
+      - name: Build designcraft-web (WASM release)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+        run: |
+          cd apps/designcraft-web
+          trunk build --release
+
+      - name: Prepare Cloudflare Pages headers & check bundle sizes
+        id: check_size
+        run: |
+          cat <<'EOF' > dist/web/_headers
+          /*
+            X-Content-Type-Options: nosniff
+            Referrer-Policy: strict-origin-when-cross-origin
+
+          /*.wasm
+            Cache-Control: public, max-age=31536000, immutable
+            Content-Type: application/wasm
+
+          /*.js
+            Cache-Control: public, max-age=31536000, immutable
+          EOF
+
+          echo "### DesignCraft Web Bundle Sizes" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -lh dist/web/ | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          MAX_BYTES=26214400
+          OVERSIZED=false
+          for f in dist/web/*; do
+            [ -f "$f" ] || continue
+            SIZE=$(stat -c%s "$f")
+            if [ "$SIZE" -gt "$MAX_BYTES" ]; then
+              echo "::warning file=$f::File exceeds Cloudflare Pages 25 MiB limit ($SIZE bytes). Use Cloudflare R2 for this asset."
+              OVERSIZED=true
+            fi
+          done
+          echo "oversized=$OVERSIZED" >> "$GITHUB_OUTPUT"
+
+      - name: Upload dist/web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: designcraft-web-dist
+          path: dist/web
+          retention-days: 14
+
+      - name: Deploy to Cloudflare Pages
+        if: env.HAS_CF_CREDS == 'true' && steps.check_size.outputs.oversized != 'true'
+        env:
+          HAS_CF_CREDS: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+          PROJECT_NAME: ${{ inputs.cloudflare_project_name || 'designcraft-web' }}
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist/web --project-name=${{ inputs.cloudflare_project_name || 'designcraft-web' }} --branch=main
+
+      - name: Deployment Status Summary
+        env:
+          HAS_CF_CREDS: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          if [ "$HAS_CF_CREDS" != "true" ]; then
+            echo "ℹ️ **Cloudflare Pages deploy skipped**: Add \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` in Repository Settings → Secrets and variables → Actions, then re-run this workflow." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ steps.check_size.outputs.oversized }}" = "true" ]; then
+            echo "⚠️ **Cloudflare Pages deploy skipped**: One or more files exceeded Cloudflare Pages' 25 MiB single-file limit. Deploy \`dist/web\` to **Cloudflare R2** instead." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "✅ **Deployed to Cloudflare Pages** successfully!" >> "$GITHUB_STEP_SUMMARY"
+          fi
